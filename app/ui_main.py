@@ -984,7 +984,7 @@ class MainWindow(QMainWindow):
     def _match(self, r, q, qn):
         if not q:
             return True
-        hay = f"{r['payee']}\n{r['detail']}\n{r['note']}\n{r['account']}".lower()
+        hay = f"{r['payee']}\n{r['detail']}\n{r['note']}\n{r['account']}\n{r.get('memo') or ''}".lower()
         return q in hay or bool(qn and qn in str(r["amount"]))
 
     def filter_quick(self):
@@ -997,7 +997,8 @@ class MainWindow(QMainWindow):
         for i, r in enumerate(rows):
             tip = (f"<b>{r['date']} · {r['payee']} · {r['amount']:,}원</b><br>"
                    + (r["detail"] or "").replace("\n", "<br>")
-                   + (f"<br>비고: {r['note']}" if r["note"] else ""))
+                   + (f"<br>비고: {r['note']}" if r["note"] else "")
+                   + ("<br><br><b>메모</b><br>" + (r.get("memo") or "").replace("\n", "<br>") if r.get("memo") else ""))
             first = (r["detail"] or "").split("\n")[0]
             first = first.split(":", 1)[1].strip() if ":" in first else first
             if r.get("files"):
@@ -1113,6 +1114,17 @@ class MainWindow(QMainWindow):
         h2.addSpacing(12)
         h2.addWidget(field_label("수령인")); h2.addWidget(self.ed_name, 1)
         v.addLayout(h2)
+        # 담당자 메모: 인쇄 안 됨, 작성이력에만 저장 (기본 2줄 높이)
+        h3 = QHBoxLayout(); h3.setSpacing(8)
+        hm = QLabel("인쇄 안 됨 · 작성이력에 같이 저장"); hm.setObjectName("Hint")
+        h3.addWidget(field_label("담당자 메모")); h3.addWidget(hm, 1)
+        v.addSpacing(2)
+        v.addLayout(h3)
+        self.ed_memo = QPlainTextEdit(); self.ed_memo.setTabChangesFocus(True)
+        self.ed_memo.setPlaceholderText("인쇄되지 않는 메모 (결제 예정일, 서류 제출 여부 등)")
+        fm = self.ed_memo.fontMetrics()
+        self.ed_memo.setFixedHeight(int(2 * fm.lineSpacing() + 2 * self.ed_memo.document().documentMargin() + 24))
+        v.addWidget(self.ed_memo)
         return w
 
     # ================================================================ 3. 설정 화면
@@ -1452,6 +1464,7 @@ class MainWindow(QMainWindow):
         self.chk_nodate.setChecked(False)
         self.cb_account.setCurrentText("")
         self.ed_note.clear()
+        self.ed_memo.clear()
         self.ed_payee.clear()
         self._set_amount_text(0)
         self.chk_vat.setChecked(False)
@@ -1484,6 +1497,7 @@ class MainWindow(QMainWindow):
                 detail = (detail + "\n" if detail else "") + note
             note = ""
         self.ed_note.setText(note)
+        self.ed_memo.setPlainText(rec.get("memo") or "")
         self.ed_detail.setPlainText(detail)
         self._set_images(self.store.images_of(rec))  # 저장해 둔 이미지(엑셀 표 등)도 같은 자리에
         self.attach_panel.set_items(self.store.files_of(rec))  # 첨부파일도 같이
@@ -1558,16 +1572,16 @@ class MainWindow(QMainWindow):
             warn(self, "저장", "지출처나 내역을 입력하세요.")
             return
         rec, imgs, files = self._record(d), self._images_payload(), self.attach_panel.payload()
-        appr = self.approval.marks()
-        if self.loaded_id and self.store.update(self.loaded_id, rec, images=imgs, files=files, appr=appr):
+        appr, memo = self.approval.marks(), self.ed_memo.toPlainText()
+        if self.loaded_id and self.store.update(self.loaded_id, rec, images=imgs, files=files, appr=appr, memo=memo):
             title, msg = "✓ 저장했습니다", "불러온 이력을 지금 내용으로 덮어썼습니다."
         else:
-            added = self.store.add(rec, images=imgs, files=files, appr=appr)
+            added = self.store.add(rec, images=imgs, files=files, appr=appr, memo=memo)
             self.loaded_id = self.store.find_id(rec)
             title, msg = ("✓ 저장했습니다", "작성이력에 새로 저장했습니다.") if added else \
                          ("✓ 저장했습니다", "같은 내용의 이력에 덮어썼습니다.")
             if not added and self.loaded_id:
-                self.store.update(self.loaded_id, rec, images=imgs, files=files, appr=appr)
+                self.store.update(self.loaded_id, rec, images=imgs, files=files, appr=appr, memo=memo)
         self.load_history()
         self.toast(f"{title} — {msg}")
         Notice(self, title, msg)
@@ -1692,7 +1706,7 @@ class MainWindow(QMainWindow):
             return
         if self.print_doc(d, files=self.attach_panel.to_print()):
             added = self.store.add(self._record(d), images=self._images_payload(), files=self.attach_panel.payload(),
-                                   appr=self.approval.marks())
+                                   appr=self.approval.marks(), memo=self.ed_memo.toPlainText())
             self.loaded_id = self.store.find_id(self._record(d))  # 이후 저장은 방금 인쇄한 이력에 덮어씀
             self.load_history()
             self.toast("인쇄했습니다." + (" 작성이력에 저장했습니다." if added else ""), 5000)
@@ -1729,17 +1743,18 @@ class MainWindow(QMainWindow):
         import openpyxl
         from openpyxl.styles import Alignment, Font, PatternFill
         wb = openpyxl.Workbook(); ws = wb.active; ws.title = "작성이력"
-        ws.append([FIELD_LABELS[f] for f in FIELDS] + ["출처"])
+        ws.append([FIELD_LABELS[f] for f in FIELDS] + ["메모", "출처"])
         for r in rows:
             ws.append([date.fromisoformat(r["date"]) if r["date"] else None, r["payee"], r["amount"],
-                       r["name"], r["detail"], r["note"], r["account"], r.get("source")])
+                       r["name"], r["detail"], r["note"], r["account"], r.get("memo") or "", r.get("source")])
         for c in ws[1]:
             c.font = Font(bold=True)
             c.fill = PatternFill("solid", fgColor="E8F0FE")
         for row in ws.iter_rows(min_row=2):
             row[0].number_format = "yyyy-mm-dd"; row[2].number_format = "#,##0"
             row[4].alignment = Alignment(wrap_text=True, vertical="top")
-        for col, wd in zip("ABCDEFGH", [11, 22, 12, 8, 60, 30, 12, 30]):
+            row[7].alignment = Alignment(wrap_text=True, vertical="top")
+        for col, wd in zip("ABCDEFGHI", [11, 22, 12, 8, 60, 30, 12, 40, 30]):
             ws.column_dimensions[col].width = wd
         ws.freeze_panes = "A2"
         try:
